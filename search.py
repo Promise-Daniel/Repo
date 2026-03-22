@@ -1,4 +1,4 @@
-from serpapi.google_search_results import GoogleSearch
+from serpapi import GoogleSearch
 from config import SERPAPI_KEY
 
 def search_web(query):
@@ -17,6 +17,6 @@ def search_web(query):
         for r in results["organic_results"][:3]:
             title = r.get("title", "")
             snippet = r.get("snippet", "")
-            url = r.get("link", "")
-            output += f"- {title}: {snippet} ({url})\n"
+            output += f"- {title}: {snippet}\n"
+
     return output if output else "No results found."
