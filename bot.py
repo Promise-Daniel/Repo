@@ -2,14 +2,40 @@
 import telebot
 from datetime import datetime
 import time
+import requests
 import random
 import sqlite3
 from config import TELEGRAM_TOKEN, BOT_USERNAME
-from search import search_web
 from gpt import get_gpt_response
+from search import search_web, needs_deep_search
 
 # ------------------------------
-# Bot & Database Initialization
+# Optional: Live news API
+# ------------------------------
+import requests
+NEWSAPI_KEY = "YOUR_NEWSAPI_KEY_HERE"  # get free key from https://newsapi.org
+
+def get_live_news(query, limit=5):
+    url = f"https://newsapi.org/v2/everything?q={query}&pageSize={limit}&sortBy=publishedAt&apiKey={NEWSAPI_KEY}"
+    try:
+        res = requests.get(url, timeout=5).json()
+        articles = res.get("articles", [])
+        results = []
+        for a in articles:
+            title = a.get("title", "")
+            desc = a.get("description", "")
+            results.append(f"{title}\n{desc}")
+        return "\n\n".join(results[:limit]) if results else "No recent news found."
+    except Exception as e:
+        print(f"[ERROR] Live news fetch failed: {e}")
+        return "Could not fetch live news."
+
+def get_current_time():
+    now = datetime.now()
+    return now.strftime("It is %H:%M on %A, %B %d, %Y")
+
+# ------------------------------
+# Bot Initialization
 # ------------------------------
 bot = telebot.TeleBot(TELEGRAM_TOKEN)
 DB_FILE = "memory.db"
@@ -17,7 +43,9 @@ DB_FILE = "memory.db"
 conn = sqlite3.connect(DB_FILE, check_same_thread=False)
 c = conn.cursor()
 
-# User memory (recent)
+# ------------------------------
+# Database Tables
+# ------------------------------
 c.execute("""
 CREATE TABLE IF NOT EXISTS user_memory (
     user_id INTEGER,
@@ -26,7 +54,6 @@ CREATE TABLE IF NOT EXISTS user_memory (
 )
 """)
 
-# Permanent memory
 c.execute("""
 CREATE TABLE IF NOT EXISTS permanent_memory (
     user_id INTEGER,
@@ -55,37 +82,21 @@ def get_user_history(user_id, limit=5):
         (user_id, limit)
     )
     rows = c.fetchall()
-    return [r[0] for r in reversed(rows)]  # oldest first
+    return [r[0] for r in reversed(rows)]
 
-def save_permanent_memory(user_id, key, value):
-    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    c.execute("""
-        INSERT OR REPLACE INTO permanent_memory (user_id, key, value, timestamp)
-        VALUES (?, ?, ?, ?)
-    """, (user_id, key, value, now))
-    conn.commit()
-
-def get_permanent_memory(user_id, key):
-    c.execute("""
-        SELECT value FROM permanent_memory WHERE user_id=? AND key=?
-    """, (user_id, key))
-    row = c.fetchone()
-    return row[0] if row else None
-
-def get_news(query="latest"):
-    news_data = search_web(f"{query} news")
-    return news_data if news_data else "No news found at the moment."
+def get_permanent_memory(user_id):
+    c.execute("SELECT key, value FROM permanent_memory WHERE user_id=?", (user_id,))
+    rows = c.fetchall()
+    return {k: v for k, v in rows}
 
 def human_typing_delay(text):
-    """Generate a realistic typing delay based on message length."""
-    base = 0.5
-    per_char = 0.03
+    base = 0.4
+    per_char = 0.02
     delay = base + len(text) * per_char
-    delay *= random.uniform(0.8, 1.2)
-    return min(delay, 5)  # max 5 seconds
+    return min(delay, 3)
 
 # ------------------------------
-# Main Handler
+# Main Bot Handler
 # ------------------------------
 @bot.message_handler(func=lambda message: True)
 def handle_message(message):
@@ -98,83 +109,109 @@ def handle_message(message):
 
     user_id = message.from_user.id
 
-    # Only respond in groups if bot mentioned or it's a reply
+    # --------------------------
+    # Group Handling
+    # --------------------------
     if message.chat.type in ["group", "supergroup"]:
-        if not (BOT_USERNAME in text or message.reply_to_message):
-            return
-        text = text.replace(BOT_USERNAME, "").strip()
+        mentioned = BOT_USERNAME.lower() in text.lower()
+        replied_to_bot = False
 
-    # Greetings
+        if message.reply_to_message and message.reply_to_message.from_user:
+            replied_to_bot = (message.reply_to_message.from_user.username or "").lower() == BOT_USERNAME.lower()
+
+        if not (mentioned or replied_to_bot):
+            return
+
+        if mentioned:
+            text = text.replace(BOT_USERNAME, "").strip()
+    # --------------------------
+    # Greeting
+    # --------------------------
     if is_greeting(text):
-        hour = datetime.now().hour
-        greet = "Good morning" if hour < 12 else "Good afternoon" if hour < 18 else "Good evening"
-        bot.reply_to(message, f"{greet}! How can I help you?")
+        bot.reply_to(message, "Hey! What do you need?")
         add_memory(user_id, text)
         return
 
-    # /news command
-    if text.lower().startswith("/news"):
-        topic = text[5:].strip() or "latest"
-        news = get_news(topic)
-        bot.reply_to(message, f"Here are the latest news for '{topic}':\n{news}")
-        add_memory(user_id, text)
-        return
-
-    # /anime command
-    if text.lower().startswith("/anime"):
-        topic = text[6:].strip() or "popular anime"
-        anime_info = search_web(topic + " anime")
-        bot.reply_to(message, f"Anime search results for '{topic}':\n{anime_info}")
-        add_memory(user_id, text)
-        return
-
-    # Permanent memory save command
-    if text.lower().startswith("remember that"):
-        # format: "Remember that my favorite anime is Naruto"
-        key_value = text[14:].split(" is ", 1)
-        if len(key_value) == 2:
-            key, value = key_value
-            save_permanent_memory(user_id, key.strip(), value.strip())
-            bot.reply_to(message, f"Got it! I’ll always remember that {key.strip()} is {value.strip()}.")
-            add_memory(user_id, text)
-            return
-        else:
-            bot.reply_to(message, "Sorry, I couldn't understand what to remember. Use: Remember that <key> is <value>.")
-            return
-
-    # Fetch user memory
-    history = get_user_history(user_id)
-    history_text = "\n".join(history) if history else "No prior messages."
-
-    # Fetch permanent memory
-    perm_mem_items = []
-    c.execute("SELECT key, value FROM permanent_memory WHERE user_id=?", (user_id,))
-    for k, v in c.fetchall():
-        perm_mem_items.append(f"{k}: {v}")
-    perm_mem_text = "\n".join(perm_mem_items) if perm_mem_items else "No permanent memory."
-
-    # Save current message
+    # --------------------------
+    # Save Current Message
+    # --------------------------
     add_memory(user_id, text)
 
-    # Typing effect
+    # --------------------------
+    # Fetch Context
+    # --------------------------
+    history = get_user_history(user_id)
+    permanent_memory = get_permanent_memory(user_id)
+    use_context = len(history) > 1
+
+    # --------------------------
+    # Handle Real-time Queries
+    # --------------------------
+    web_data = None
+    if any(k in text.lower() for k in ["time", "date"]):
+        reply = get_current_time()
+        bot.reply_to(message, reply)
+        return
+    elif any(k in text.lower() for k in ["news", "happening", "update"]):
+        reply = get_live_news(text)
+        bot.reply_to(message, reply)
+        return
+    elif needs_deep_search(text):
+        try:
+            web_data = search_web(text)
+        except Exception as e:
+            print(f"[ERROR] Web search failed for '{text}': {e}")
+            web_data = None
+    else:
+        try:
+            web_data = search_web(text)
+        except Exception as e:
+            web_data = None
+
+NEWSAPI_KEY = "YOUR_NEWSAPI_KEY"
+def get_live_news(query, limit=5):
+    url = f"https://newsapi.org/v2/everything?q={query}&pageSize={limit}&sortBy=publishedAt&apiKey={NEWSAPI_KEY}"
+    try:
+        res = requests.get(url, timeout=5).json()
+        articles = res.get("articles", [])
+        results = []
+        for a in articles:
+            title = a.get("title", "")
+            desc = a.get("description", "")
+            results.append(f"{title}\n{desc}")
+        return "\n\n".join(results[:limit]) if results else "No recent news found."
+    except Exception as e:
+        print(f"[ERROR] NewsAPI fetch failed: {e}")
+        return "Could not fetch live news."            
+
+    # --------------------------
+    # Human-like Typing Effect
+    # --------------------------
     bot.send_chat_action(message.chat.id, "typing")
     time.sleep(human_typing_delay(text))
 
-    # GPT response
+    # --------------------------
+    # Generate GPT Response
+    # --------------------------
     try:
-        web_data = search_web(text)
         reply = get_gpt_response(
-            user_input=f"{text}\n\nUser history:\n{history_text}\nPermanent memory:\n{perm_mem_text}",
+            user_input=text,
+            history=history if use_context else [],
+            permanent_memory=permanent_memory,
             web_data=web_data
         )
     except Exception as e:
-        reply = f"Error generating response: {str(e)}"
+        print(f"[ERROR] GPT failed for user {user_id}: {e}")
+        reply = "Sorry, I had trouble generating a response."
 
+    # --------------------------
+    # Reply to User
+    # --------------------------
     bot.reply_to(message, reply)
 
 # ------------------------------
-# Start the bot
+# Run Bot
 # ------------------------------
 if __name__ == "__main__":
-    print("Bot is running...")
+    print("Bot running...")
     bot.infinity_polling()
