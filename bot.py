@@ -1,217 +1,223 @@
-# bot.py
 import telebot
 from datetime import datetime
 import time
-import requests
-import random
 import sqlite3
+import requests
+from bs4 import BeautifulSoup
 from config import TELEGRAM_TOKEN, BOT_USERNAME
 from gpt import get_gpt_response
-from search import search_web, needs_deep_search
+from search import search_web
 
 # ------------------------------
-# Optional: Live news API
-# ------------------------------
-import requests
-NEWSAPI_KEY = "YOUR_NEWSAPI_KEY_HERE"  # get free key from https://newsapi.org
-
-def get_live_news(query, limit=5):
-    url = f"https://newsapi.org/v2/everything?q={query}&pageSize={limit}&sortBy=publishedAt&apiKey={NEWSAPI_KEY}"
-    try:
-        res = requests.get(url, timeout=5).json()
-        articles = res.get("articles", [])
-        results = []
-        for a in articles:
-            title = a.get("title", "")
-            desc = a.get("description", "")
-            results.append(f"{title}\n{desc}")
-        return "\n\n".join(results[:limit]) if results else "No recent news found."
-    except Exception as e:
-        print(f"[ERROR] Live news fetch failed: {e}")
-        return "Could not fetch live news."
-
-def get_current_time():
-    now = datetime.now()
-    return now.strftime("It is %H:%M on %A, %B %d, %Y")
-
-# ------------------------------
-# Bot Initialization
+# Bot Setup
 # ------------------------------
 bot = telebot.TeleBot(TELEGRAM_TOKEN)
-DB_FILE = "memory.db"
+BOT_ID = bot.get_me().id
 
-conn = sqlite3.connect(DB_FILE, check_same_thread=False)
+conn = sqlite3.connect("memory.db", check_same_thread=False)
 c = conn.cursor()
 
 # ------------------------------
-# Database Tables
+# DB Setup
 # ------------------------------
-c.execute("""
-CREATE TABLE IF NOT EXISTS user_memory (
+c.execute("""CREATE TABLE IF NOT EXISTS user_memory (
     user_id INTEGER,
     message TEXT,
     timestamp TEXT
-)
-""")
+)""")
 
-c.execute("""
-CREATE TABLE IF NOT EXISTS permanent_memory (
+c.execute("""CREATE TABLE IF NOT EXISTS permanent_memory (
     user_id INTEGER,
     key TEXT,
     value TEXT,
     timestamp TEXT,
     UNIQUE(user_id, key)
-)
-""")
+)""")
 conn.commit()
 
 # ------------------------------
-# Helper Functions
+# Helpers
 # ------------------------------
-def is_greeting(text):
-    return text.lower() in ["hi", "hello", "hey", "yo", "sup"]
-
 def add_memory(user_id, text):
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     c.execute("INSERT INTO user_memory VALUES (?, ?, ?)", (user_id, text, now))
     conn.commit()
 
 def get_user_history(user_id, limit=5):
-    c.execute(
-        "SELECT message FROM user_memory WHERE user_id=? ORDER BY rowid DESC LIMIT ?",
-        (user_id, limit)
-    )
-    rows = c.fetchall()
-    return [r[0] for r in reversed(rows)]
+    c.execute("SELECT message FROM user_memory WHERE user_id=? ORDER BY rowid DESC LIMIT ?", (user_id, limit))
+    return [r[0] for r in reversed(c.fetchall())]
 
 def get_permanent_memory(user_id):
     c.execute("SELECT key, value FROM permanent_memory WHERE user_id=?", (user_id,))
-    rows = c.fetchall()
-    return {k: v for k, v in rows}
+    return {k: v for k, v in c.fetchall()}
 
-def human_typing_delay(text):
-    base = 0.4
-    per_char = 0.02
-    delay = base + len(text) * per_char
-    return min(delay, 3)
+def human_delay(text):
+    return min(0.4 + len(text) * 0.02, 3)
 
 # ------------------------------
-# Main Bot Handler
+# INTENT DETECTION (SMART)
+# ------------------------------
+def detect_intent(text):
+    text = text.lower()
+    if any(k in text for k in ["weather", "temperature", "rain"]):
+        return "weather"
+    elif any(k in text for k in ["news", "happening", "world", "update"]):
+        return "news"
+    elif any(k in text for k in ["time", "date"]):
+        return "time"
+    elif any(k in text for k in ["thanks", "thank you", "bye"]):
+        return "end"
+    elif text in ["hi", "hello", "hey", "yo"]:
+        return "greeting"
+    else:
+        return "normal"
+
+# ------------------------------
+# LIVE WEATHER (GLOBAL via Web Search)
+# ------------------------------
+def get_weather(city=None):
+    try:
+        if not city:
+            city = "current location"  # fallback
+
+        # Construct Google search query
+        query = f"{city} weather"
+        url = f"https://www.google.com/search?q={query}"
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
+        }
+
+        res = requests.get(url, headers=headers, timeout=5)
+        soup = BeautifulSoup(res.text, "html.parser")
+
+        # Parse temperature and condition from Google snippet
+        temp_tag = soup.find("div", class_="BNeawe iBp4i AP7Wnd")
+        cond_tag = soup.find("div", class_="BNeawe tAd8D AP7Wnd")
+
+        temp = temp_tag.text if temp_tag else "N/A"
+        cond = cond_tag.text if cond_tag else "N/A"
+
+        return f"🌦 Weather in {city}: {temp}, {cond}"
+
+    except Exception as e:
+        print(f"[Weather ERROR] {e}")
+        return "Couldn't fetch weather."
+
+# ------------------------------
+# LIVE NEWS
+# ------------------------------
+NEWS_API_KEY = "bd0a6b4a7c7745d6ab8ef71c9b0b4038"
+
+def get_news(query):
+    try:
+        url = f"https://newsapi.org/v2/everything?q={query}&pageSize=5&sortBy=publishedAt&apiKey={NEWS_API_KEY}"
+        data = requests.get(url, timeout=5).json()
+
+        articles = data.get("articles", [])
+        results = []
+
+        for a in articles[:5]:
+            results.append(f"{a['title']}\n{a.get('description','')}")
+
+        return "\n\n".join(results) if results else "No recent news found."
+    except:
+        return "Couldn't fetch news."
+
+# ------------------------------
+# CITY EXTRACTION (Optional)
+# ------------------------------
+def extract_city(text):
+    # Look for "in <city>" pattern
+    text = text.lower()
+    if "in " in text:
+        return text.split("in ")[-1].strip()
+    return None
+
+# ------------------------------
+# MAIN HANDLER
 # ------------------------------
 @bot.message_handler(func=lambda message: True)
 def handle_message(message):
-    text = message.text
-    if not text:
-        return
-    text = text.strip()
-    if not text:
-        return
-
-    user_id = message.from_user.id
-
-    # --------------------------
-    # Group Handling
-    # --------------------------
-    if message.chat.type in ["group", "supergroup"]:
-        mentioned = BOT_USERNAME.lower() in text.lower()
-        replied_to_bot = False
-
-        if message.reply_to_message and message.reply_to_message.from_user:
-            replied_to_bot = (message.reply_to_message.from_user.username or "").lower() == BOT_USERNAME.lower()
-
-        if not (mentioned or replied_to_bot):
+    try:
+        text = message.text
+        if not text:
             return
 
-        if mentioned:
+        text = text.strip()
+        user_id = message.from_user.id
+
+        print(f"[DEBUG] {text}")
+
+        # --------------------------
+        # GROUP FIX
+        # --------------------------
+        if message.chat.type in ["group", "supergroup"]:
+            mentioned = BOT_USERNAME.lower().replace("@", "") in text.lower()
+            replied = (
+                message.reply_to_message and
+                message.reply_to_message.from_user and
+                message.reply_to_message.from_user.id == BOT_ID
+            )
+            if not (mentioned or replied):
+                return
             text = text.replace(BOT_USERNAME, "").strip()
-    # --------------------------
-    # Greeting
-    # --------------------------
-    if is_greeting(text):
-        bot.reply_to(message, "Hey! What do you need?")
+
+        # --------------------------
+        # INTENT
+        # --------------------------
+        intent = detect_intent(text)
+
+        if intent == "greeting":
+            bot.reply_to(message, "Hey! What do you need?")
+            return
+
+        if intent == "end":
+            bot.reply_to(message, "Alright, see you later 👋")
+            return
+
+        if intent == "time":
+            bot.reply_to(message, datetime.now().strftime("%H:%M, %A"))
+            return
+
+        if intent == "weather":
+            city = extract_city(text)
+            bot.reply_to(message, get_weather(city))
+            return
+
+        if intent == "news":
+            bot.reply_to(message, get_news(text))
+            return
+
+        # --------------------------
+        # MEMORY
+        # --------------------------
         add_memory(user_id, text)
-        return
+        history = get_user_history(user_id)
+        memory = get_permanent_memory(user_id)
 
-    # --------------------------
-    # Save Current Message
-    # --------------------------
-    add_memory(user_id, text)
+        # --------------------------
+        # SEARCH + GPT
+        # --------------------------
+        web_data = search_web(text)
 
-    # --------------------------
-    # Fetch Context
-    # --------------------------
-    history = get_user_history(user_id)
-    permanent_memory = get_permanent_memory(user_id)
-    use_context = len(history) > 1
+        bot.send_chat_action(message.chat.id, "typing")
+        time.sleep(human_delay(text))
 
-    # --------------------------
-    # Handle Real-time Queries
-    # --------------------------
-    web_data = None
-    if any(k in text.lower() for k in ["time", "date"]):
-        reply = get_current_time()
-        bot.reply_to(message, reply)
-        return
-    elif any(k in text.lower() for k in ["news", "happening", "update"]):
-        reply = get_live_news(text)
-        bot.reply_to(message, reply)
-        return
-    elif needs_deep_search(text):
-        try:
-            web_data = search_web(text)
-        except Exception as e:
-            print(f"[ERROR] Web search failed for '{text}': {e}")
-            web_data = None
-    else:
-        try:
-            web_data = search_web(text)
-        except Exception as e:
-            web_data = None
-
-NEWSAPI_KEY = "YOUR_NEWSAPI_KEY"
-def get_live_news(query, limit=5):
-    url = f"https://newsapi.org/v2/everything?q={query}&pageSize={limit}&sortBy=publishedAt&apiKey={NEWSAPI_KEY}"
-    try:
-        res = requests.get(url, timeout=5).json()
-        articles = res.get("articles", [])
-        results = []
-        for a in articles:
-            title = a.get("title", "")
-            desc = a.get("description", "")
-            results.append(f"{title}\n{desc}")
-        return "\n\n".join(results[:limit]) if results else "No recent news found."
-    except Exception as e:
-        print(f"[ERROR] NewsAPI fetch failed: {e}")
-        return "Could not fetch live news."            
-
-    # --------------------------
-    # Human-like Typing Effect
-    # --------------------------
-    bot.send_chat_action(message.chat.id, "typing")
-    time.sleep(human_typing_delay(text))
-
-    # --------------------------
-    # Generate GPT Response
-    # --------------------------
-    try:
         reply = get_gpt_response(
             user_input=text,
-            history=history if use_context else [],
-            permanent_memory=permanent_memory,
+            history=history,
+            permanent_memory=memory,
             web_data=web_data
         )
+
+        bot.reply_to(message, reply)
+
     except Exception as e:
-        print(f"[ERROR] GPT failed for user {user_id}: {e}")
-        reply = "Sorry, I had trouble generating a response."
-
-    # --------------------------
-    # Reply to User
-    # --------------------------
-    bot.reply_to(message, reply)
+        print(f"[ERROR] {e}")
+        bot.reply_to(message, "Something went wrong.")
 
 # ------------------------------
-# Run Bot
+# RUN
 # ------------------------------
-if __name__ == "__main__":
-    print("Bot running...")
-    bot.infinity_polling()
+print("Bot running...")
+bot.infinity_polling()
