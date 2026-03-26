@@ -3,15 +3,11 @@ from config import GROQ_API_KEY
 
 client = Groq(api_key=GROQ_API_KEY)
 
-def get_gpt_response(user_input, history=None, permanent_memory=None, web_data=None):
-    history = history or []
-    permanent_memory = permanent_memory or {}
-    web_data = web_data or ""
+def get_gpt_response(user_input: str, history: list = None, permanent_memory: dict = None, web_data: str = ""):
+    system_prompt = """You are a highly intelligent, helpful and concise AI assistant.
+Answer directly and clearly. Use provided web data when relevant.
+Be natural and insightful.
 
-    # ------------------------------
-    # SYSTEM PROMPT (CORE BRAIN)
-    # ------------------------------
-    system_prompt = """
 You are an advanced AI research assistant with deep reasoning ability.
 
 Your role is to:
@@ -44,58 +40,33 @@ STYLE:
 - Natural and human-like (like ChatGPT)
 - Clear, not robotic
 - Insightful but not unnecessarily long
-"""
+
+You are a helpful, intelligent, and concise AI assistant.
+Focus on giving clear, accurate, and useful answers.
+Use external data when provided, but don't mention "according to my search" unless necessary.
+Be natural and friendly"""
 
     messages = [{"role": "system", "content": system_prompt}]
 
-    # ------------------------------
-    # ADD CONTEXT (ONLY IF USEFUL)
-    # ------------------------------
     if history:
-        messages.append({
-            "role": "system",
-            "content": "Relevant past conversation:\n" + "\n".join(history)
-        })
+        messages.append({"role": "system", "content": "Recent conversation:\n" + "\n".join(history[-7:])})
 
     if permanent_memory:
-        mem_text = "\n".join([f"{k}: {v}" for k, v in permanent_memory.items()])
-        messages.append({
-            "role": "system",
-            "content": f"User facts:\n{mem_text}"
-        })
+        mem = "\n".join([f"{k}: {v}" for k, v in permanent_memory.items()])
+        messages.append({"role": "system", "content": f"User facts:\n{mem}"})
 
     if web_data:
-        messages.append({
-            "role": "system",
-            "content": f"External knowledge (may contain noise):\n{web_data}"
-        })
+        messages.append({"role": "system", "content": f"Web information:\n{web_data[:2000]}"})
 
-        # Extra instruction for filtering
-        messages.append({
-            "role": "system",
-            "content": "Filter out low-quality or irrelevant information from external knowledge."
-        })
+    messages.append({"role": "user", "content": user_input})
 
-    # ------------------------------
-    # USER QUESTION (ONLY THIS)
-    # ------------------------------
-    messages.append({
-        "role": "user",
-        "content": user_input
-    })
-
-    # ------------------------------
-    # RESPONSE GENERATION
-    # ------------------------------
     try:
-        response = client.chat.completions.create(
+        resp = client.chat.completions.create(
             model="llama-3.3-70b-versatile",
             messages=messages,
-            temperature=0.6,   # balance of intelligence + creativity
-            max_tokens=1200    # allows deeper answers
+            temperature=0.65,
+            max_tokens=1100
         )
-
-        return response.choices[0].message.content
-
+        return resp.choices[0].message.content
     except Exception as e:
-        return f"Error generating response: {str(e)}"
+        return f"Error: {str(e)[:200]}"

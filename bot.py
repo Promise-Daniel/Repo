@@ -1,223 +1,117 @@
 import telebot
-from datetime import datetime
-import time
-import sqlite3
-import requests
-from bs4 import BeautifulSoup
+import logging
 from config import TELEGRAM_TOKEN, BOT_USERNAME
+from utils.memory import add_memory, get_user_history, get_permanent_memory, add_permanent_memory, clear_user_memory, delete_permanent_key
+from utils.search import get_weather, search_web
 from gpt import get_gpt_response
-from search import search_web
 
-# ------------------------------
-# Bot Setup
-# ------------------------------
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+
 bot = telebot.TeleBot(TELEGRAM_TOKEN)
 BOT_ID = bot.get_me().id
 
-conn = sqlite3.connect("memory.db", check_same_thread=False)
-c = conn.cursor()
+def should_reply(message):
+    if message.chat.type in ["private"]:
+        return True
+    text = (message.text or "").lower()
+    mentioned = BOT_USERNAME.lower() in text
+    replied = message.reply_to_message and message.reply_to_message.from_user.id == BOT_ID
+    return mentioned or replied
 
-# ------------------------------
-# DB Setup
-# ------------------------------
-c.execute("""CREATE TABLE IF NOT EXISTS user_memory (
-    user_id INTEGER,
-    message TEXT,
-    timestamp TEXT
-)""")
+@bot.message_handler(commands=['start'])
+def start(message):
+    bot.reply_to(message, "Hey! I'm your advanced AI assistant.\nAsk me anything or use /help")
 
-c.execute("""CREATE TABLE IF NOT EXISTS permanent_memory (
-    user_id INTEGER,
-    key TEXT,
-    value TEXT,
-    timestamp TEXT,
-    UNIQUE(user_id, key)
-)""")
-conn.commit()
+@bot.message_handler(commands=['help'])
+def help_cmd(message):
+    bot.reply_to(message, 
+        "Commands:\n"
+        "/start - Start\n"
+        "/help - This message\n"
+        "/clear - Clear short memory\n"
+        "/remember <key> <value> - Save permanent info\n"
+        "/myinfo - Show saved info\n"
+        "/forget <key> - Delete saved key"
+    )
 
-# ------------------------------
-# Helpers
-# ------------------------------
-def add_memory(user_id, text):
-    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    c.execute("INSERT INTO user_memory VALUES (?, ?, ?)", (user_id, text, now))
-    conn.commit()
+@bot.message_handler(commands=['clear'])
+def clear_cmd(message):
+    clear_user_memory(message.from_user.id)
+    bot.reply_to(message, "Short-term memory cleared ✅")
 
-def get_user_history(user_id, limit=5):
-    c.execute("SELECT message FROM user_memory WHERE user_id=? ORDER BY rowid DESC LIMIT ?", (user_id, limit))
-    return [r[0] for r in reversed(c.fetchall())]
-
-def get_permanent_memory(user_id):
-    c.execute("SELECT key, value FROM permanent_memory WHERE user_id=?", (user_id,))
-    return {k: v for k, v in c.fetchall()}
-
-def human_delay(text):
-    return min(0.4 + len(text) * 0.02, 3)
-
-# ------------------------------
-# INTENT DETECTION (SMART)
-# ------------------------------
-def detect_intent(text):
-    text = text.lower()
-    if any(k in text for k in ["weather", "temperature", "rain"]):
-        return "weather"
-    elif any(k in text for k in ["news", "happening", "world", "update"]):
-        return "news"
-    elif any(k in text for k in ["time", "date"]):
-        return "time"
-    elif any(k in text for k in ["thanks", "thank you", "bye"]):
-        return "end"
-    elif text in ["hi", "hello", "hey", "yo"]:
-        return "greeting"
-    else:
-        return "normal"
-
-# ------------------------------
-# LIVE WEATHER (GLOBAL via Web Search)
-# ------------------------------
-def get_weather(city=None):
+@bot.message_handler(commands=['remember'])
+def remember_cmd(message):
     try:
-        if not city:
-            city = "current location"  # fallback
-
-        # Construct Google search query
-        query = f"{city} weather"
-        url = f"https://www.google.com/search?q={query}"
-        headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
-        }
-
-        res = requests.get(url, headers=headers, timeout=5)
-        soup = BeautifulSoup(res.text, "html.parser")
-
-        # Parse temperature and condition from Google snippet
-        temp_tag = soup.find("div", class_="BNeawe iBp4i AP7Wnd")
-        cond_tag = soup.find("div", class_="BNeawe tAd8D AP7Wnd")
-
-        temp = temp_tag.text if temp_tag else "N/A"
-        cond = cond_tag.text if cond_tag else "N/A"
-
-        return f"🌦 Weather in {city}: {temp}, {cond}"
-
-    except Exception as e:
-        print(f"[Weather ERROR] {e}")
-        return "Couldn't fetch weather."
-
-# ------------------------------
-# LIVE NEWS
-# ------------------------------
-NEWS_API_KEY = "bd0a6b4a7c7745d6ab8ef71c9b0b4038"
-
-def get_news(query):
-    try:
-        url = f"https://newsapi.org/v2/everything?q={query}&pageSize=5&sortBy=publishedAt&apiKey={NEWS_API_KEY}"
-        data = requests.get(url, timeout=5).json()
-
-        articles = data.get("articles", [])
-        results = []
-
-        for a in articles[:5]:
-            results.append(f"{a['title']}\n{a.get('description','')}")
-
-        return "\n\n".join(results) if results else "No recent news found."
+        _, key, *value = message.text.split()
+        value = " ".join(value)
+        add_permanent_memory(message.from_user.id, key, value)
+        bot.reply_to(message, f"Remembered: {key} = {value}")
     except:
-        return "Couldn't fetch news."
+        bot.reply_to(message, "Usage: /remember key value")
 
-# ------------------------------
-# CITY EXTRACTION (Optional)
-# ------------------------------
-def extract_city(text):
-    # Look for "in <city>" pattern
-    text = text.lower()
-    if "in " in text:
-        return text.split("in ")[-1].strip()
-    return None
+@bot.message_handler(commands=['myinfo'])
+def myinfo_cmd(message):
+    mem = get_permanent_memory(message.from_user.id)
+    if not mem:
+        bot.reply_to(message, "No permanent info saved yet.")
+    else:
+        text = "\n".join([f"• {k}: {v}" for k, v in mem.items()])
+        bot.reply_to(message, f"Your saved info:\n{text}")
 
-# ------------------------------
-# MAIN HANDLER
-# ------------------------------
-@bot.message_handler(func=lambda message: True)
-def handle_message(message):
+@bot.message_handler(commands=['forget'])
+def forget_cmd(message):
     try:
-        text = message.text
-        if not text:
-            return
+        _, key = message.text.split(maxsplit=1)
+        delete_permanent_key(message.from_user.id, key)
+        bot.reply_to(message, f"Forgot {key}")
+    except:
+        bot.reply_to(message, "Usage: /forget key")
 
-        text = text.strip()
-        user_id = message.from_user.id
+@bot.message_handler(func=lambda m: True)
+def handle_message(message):
+    if not message.text or not should_reply(message):
+        return
 
-        print(f"[DEBUG] {text}")
+    text = message.text.strip()
+    user_id = message.from_user.id
 
-        # --------------------------
-        # GROUP FIX
-        # --------------------------
-        if message.chat.type in ["group", "supergroup"]:
-            mentioned = BOT_USERNAME.lower().replace("@", "") in text.lower()
-            replied = (
-                message.reply_to_message and
-                message.reply_to_message.from_user and
-                message.reply_to_message.from_user.id == BOT_ID
-            )
-            if not (mentioned or replied):
-                return
-            text = text.replace(BOT_USERNAME, "").strip()
+    if BOT_USERNAME in text:
+        text = text.replace(BOT_USERNAME, "").strip()
 
-        # --------------------------
-        # INTENT
-        # --------------------------
-        intent = detect_intent(text)
+    if not text:
+        return
 
-        if intent == "greeting":
-            bot.reply_to(message, "Hey! What do you need?")
-            return
+    logging.info(f"[{user_id}] {text}")
 
-        if intent == "end":
-            bot.reply_to(message, "Alright, see you later 👋")
-            return
-
-        if intent == "time":
-            bot.reply_to(message, datetime.now().strftime("%H:%M, %A"))
-            return
-
-        if intent == "weather":
-            city = extract_city(text)
-            bot.reply_to(message, get_weather(city))
-            return
-
-        if intent == "news":
-            bot.reply_to(message, get_news(text))
-            return
-
-        # --------------------------
-        # MEMORY
-        # --------------------------
-        add_memory(user_id, text)
-        history = get_user_history(user_id)
-        memory = get_permanent_memory(user_id)
-
-        # --------------------------
-        # SEARCH + GPT
-        # --------------------------
-        web_data = search_web(text)
-
+    try:
         bot.send_chat_action(message.chat.id, "typing")
-        time.sleep(human_delay(text))
 
-        reply = get_gpt_response(
-            user_input=text,
-            history=history,
-            permanent_memory=memory,
-            web_data=web_data
-        )
+        lower = text.lower()
+        is_deep = any(word in lower for word in ["explain", "why", "how", "detail", "theory", "depth", "in-depth"])
+
+        if any(w in lower for w in ["weather", "temperature", "rain", "forecast"]):
+            city = text.split("in")[-1].strip() if "in" in lower else None
+            reply = get_weather(city)
+        elif "news" in lower:
+            reply = search_web(text, deep=True)
+        else:
+            add_memory(user_id, text)
+            history = get_user_history(user_id)
+            memory = get_permanent_memory(user_id)
+            web_data = search_web(text, deep=is_deep)
+
+            reply = get_gpt_response(
+                user_input=text,
+                history=history,
+                permanent_memory=memory,
+                web_data=web_data
+            )
 
         bot.reply_to(message, reply)
 
     except Exception as e:
-        print(f"[ERROR] {e}")
-        bot.reply_to(message, "Something went wrong.")
+        logging.error(f"Error: {e}")
+        bot.reply_to(message, "Something went wrong. Please try again.")
 
-# ------------------------------
-# RUN
-# ------------------------------
-print("Bot running...")
+print("🚀 AI Bot is running...")
 bot.infinity_polling()

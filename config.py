@@ -1,5 +1,13 @@
-TELEGRAM_TOKEN = "8729713815:AAFxaEIOsn1Y9P3OrHaq6ZLbrLScmKywOUI"
-GROQ_API_KEY = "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"
 import os
-SERPAPI_KEY = os.getenv("SERPAPI_KEY", "P7150da70b91ac05d8d29c850c8fb8f22a136884c")
-BOT_USERNAME = "@doggrapist_bot"
+from dotenv import load_dotenv
+
+load_dotenv()
+
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+NEWS_API_KEY = os.getenv("NEWS_API_KEY")
+SERPAPI_KEY = os.getenv("SERPAPI_KEY")
+BOT_USERNAME = os.getenv("BOT_USERNAME", "@doggrapist_bot")
+
+if not TELEGRAM_TOKEN or not GROQ_API_KEY:
+    raise ValueError("Missing TELEGRAM_TOKEN or GROQ_API_KEY in .env")
